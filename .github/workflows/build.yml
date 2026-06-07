@@ -1,0 +1,91 @@
+name: Build Playnite Extension
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore packages
+        shell: pwsh
+        run: >
+          msbuild .\MultiRandomGameSelector.csproj
+          /t:Restore
+          /p:RestorePackagesConfig=true
+          /p:SolutionDir="${{ github.workspace }}\"
+
+      - name: Build release
+        shell: pwsh
+        run: msbuild .\MultiRandomGameSelector.csproj /p:Configuration=Release
+
+      - name: Package extension
+        id: package
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -Path .\extension.yaml -Pattern '^Version:\s*(.+)$'
+          if (-not $versionLine) {
+            throw "extension.yaml is missing a Version field."
+          }
+
+          $manifestVersion = $versionLine.Matches[0].Groups[1].Value.Trim()
+          $version = $manifestVersion
+
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(.+)$') {
+              throw "Release tags must use the vX.Y.Z format."
+            }
+
+            $tagVersion = $Matches[1]
+            if ($tagVersion -ne $manifestVersion) {
+              throw "Tag version '$tagVersion' does not match extension.yaml Version '$manifestVersion'. Update extension.yaml before tagging."
+            }
+
+            $version = $tagVersion
+          }
+
+          $packageName = "MultiRandomGameSelector-$version"
+          $artifacts = Join-Path $env:GITHUB_WORKSPACE "artifacts"
+          $stage = Join-Path $env:RUNNER_TEMP $packageName
+          $zipPath = Join-Path $env:RUNNER_TEMP "$packageName.zip"
+          $pextPath = Join-Path $artifacts "$packageName.pext"
+
+          New-Item -ItemType Directory -Force -Path $artifacts | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item .\bin\Release\MultiRandomGameSelector.dll $stage -Force
+          Copy-Item .\bin\Release\extension.yaml $stage -Force
+
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
+          Copy-Item $zipPath $pextPath -Force
+
+          "package_name=$packageName" >> $env:GITHUB_OUTPUT
+          "pext_path=$pextPath" >> $env:GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.package_name }}
+          path: ${{ steps.package.outputs.pext_path }}
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.package.outputs.pext_path }}
